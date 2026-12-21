@@ -233,10 +233,12 @@ def tool_named(instance: llm.APIInstance, name: str) -> llm.Tool:
     return next(tool for tool in instance.tools if tool.name == name)
 
 
-async def call(
-    hass: HomeAssistant, tool: llm.Tool, args: dict[str, Any]
-) -> llm.ToolResult:
-    """Call ``tool`` the way a conversation agent does."""
+async def call(hass: HomeAssistant, tool: llm.Tool, args: Any) -> llm.ToolResult:
+    """Call ``tool`` the way a conversation agent does.
+
+    Core forwards ``tool_args`` without schema validation, so a test may
+    pass the JSON string a model sometimes sends.
+    """
     result = await tool.async_call(hass, llm.ToolInput(tool.name, args), llm_context())
     assert isinstance(result, llm.ToolResult)
     return result

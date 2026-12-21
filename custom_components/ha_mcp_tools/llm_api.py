@@ -74,6 +74,15 @@ from .const import (
     EXPOSURE_TOOL_SEARCH,
     OPT_LLM_API_EXPOSURE,
 )
+from .llm_api_proxy import (
+    UNREADABLE_PROXY_TARGET,
+    dispatched_proxy_target,
+    exposed_tool_name,
+    forwarded_proxy_arguments,
+    is_call_proxy,
+    is_server_search_tool,
+    target_is_exposed,
+)
 from .llm_api_search import CALL_TOOL_NAME as _CALL_TOOL_NAME
 from .llm_api_search import SEARCH_TOOL_NAME as _SEARCH_TOOL_NAME
 from .llm_api_search import HaMcpSearchTool
@@ -103,82 +112,6 @@ LIST_TOOLS_TIMEOUT_SECONDS = 10.0
 # remote-server integration would allow. The conversation agent shows a spinner
 # for the duration, so err generous rather than kill a legitimate slow tool.
 CALL_TOOL_TIMEOUT_SECONDS = 300.0
-
-
-def _canonical_assist_name(name: str) -> str:
-    """Map an exposed ``ha<digit>_*`` name to the canonical ``ha_*`` name."""
-    if (
-        len(name) > 4
-        and name.startswith("ha")
-        and name[2] in "0123456789"
-        and name[3] == "_"
-    ):
-        return f"ha_{name[4:]}"
-    return name
-
-
-def _tool_suffix(name: str) -> str | None:
-    """Return the suffix after ``ha_`` or ``ha<digit>_``, else None."""
-    if name.startswith("ha_"):
-        return name[3:]
-    if (
-        len(name) > 4
-        and name.startswith("ha")
-        and name[2] in "0123456789"
-        and name[3] == "_"
-    ):
-        return name[4:]
-    return None
-
-
-def _is_server_search_tool(name: str) -> bool:
-    """True for the server's search tool, prefixed or not.
-
-    Assist synthesizes its own ``ha_search_tools``, so the server's copy is
-    never mirrored, including when an instance identifier exposes it as
-    ``ha<digit>_search_tools``. The call proxies stay reachable: with Tool
-    Search on they are Assist's route to tools that are not pinned.
-    """
-    return _tool_suffix(name) == "search_tools"
-
-
-def _is_call_proxy(name: str) -> bool:
-    """True for a categorized call proxy, prefixed or not."""
-    return _tool_suffix(name) in (
-        "call_read_tool",
-        "call_write_tool",
-        "call_delete_tool",
-    )
-
-
-def _dispatched_proxy_target(name: str, arguments: Any) -> str | None:
-    """Return the tool a call proxy will dispatch, after nested envelopes.
-
-    The server unwraps ``name``/``arguments`` when a proxy is called with
-    another proxy envelope. Exposure has to follow the same unwrap, or a
-    hidden target stays reachable one envelope down.
-    """
-    if not _is_call_proxy(name) or not isinstance(arguments, dict):
-        return None
-    target = arguments.get("name")
-    if not isinstance(target, str) or not target:
-        return None
-    nested = arguments.get("arguments")
-    while (
-        _is_call_proxy(target)
-        and isinstance(nested, dict)
-        and isinstance(nested.get("name"), str)
-        and "arguments" in nested
-    ):
-        target = nested["name"]
-        nested = nested.get("arguments")
-    return target
-
-
-def _target_is_exposed(name: str, exposed: set[str]) -> bool:
-    """Whether ``name`` matches an exposed tool after canonicalizing both."""
-    wanted = _canonical_assist_name(name)
-    return any(_canonical_assist_name(item) == wanted for item in exposed)
 
 
 def _full_catalog_url(server_url: str) -> str:
@@ -586,8 +519,11 @@ class HaMcpTool(llm.Tool):
         llm_context: llm.LLMContext,
     ) -> llm.ToolResult:
         """Call the tool on the in-process server and return its result."""
+        arguments = forwarded_proxy_arguments(self.name, tool_input.tool_args)
+        if arguments is None:
+            return _unknown_tool(self.name)
         refused = _refuse_hidden_proxy_target(
-            self.name, tool_input.tool_args, self._exposed_targets
+            self.name, arguments, self._exposed_targets
         )
         if refused is not None:
             return refused
@@ -595,12 +531,14 @@ class HaMcpTool(llm.Tool):
             hass,
             self._server_url,
             self.name,
-            tool_input.tool_args,
+            arguments,
             llm_context.platform,
         )
         if dumped is None:
-            target = _dispatched_proxy_target(self.name, tool_input.tool_args)
-            return _unknown_tool(target or self.name)
+            target = dispatched_proxy_target(self.name, arguments)
+            return _unknown_tool(
+                self.name if target in {None, UNREADABLE_PROXY_TARGET} else target
+            )
         return tool_result(dumped, error=dumped.get("isError") is True)
 
 
@@ -610,10 +548,14 @@ def _refuse_hidden_proxy_target(
     """Unknown-tool when a proxy names a target outside the exposed set."""
     if exposed_targets is None:
         return None
-    target = _dispatched_proxy_target(name, arguments)
-    if target is None or _target_is_exposed(target, exposed_targets):
+    target = dispatched_proxy_target(name, arguments)
+    if target is None:
         return None
-    return _unknown_tool(target)
+    if target == UNREADABLE_PROXY_TARGET or not target_is_exposed(
+        target, exposed_targets
+    ):
+        return _unknown_tool(name if target == UNREADABLE_PROXY_TARGET else target)
+    return None
 
 
 def _unknown_tool(name: str) -> llm.ToolResult:
@@ -653,10 +595,12 @@ async def _forward_tool_call(
             )
             if name not in {tool.name for tool in exposed}:
                 return None
-            target = _dispatched_proxy_target(name, arguments)
+            target = dispatched_proxy_target(name, arguments)
+            if target == UNREADABLE_PROXY_TARGET:
+                return None
             if target is not None:
                 live_targets = await _list_exposed_targets(server_url)
-                if not _target_is_exposed(target, live_targets):
+                if not target_is_exposed(target, live_targets):
                     return None
             result = await session.call_tool(name, arguments)
     except _transport_errors() as err:
@@ -716,9 +660,14 @@ class HaMcpCallTool(llm.Tool):
         llm_context: llm.LLMContext,
     ) -> llm.ToolResult:
         """Forward the call when the target is exposed; unknown-tool otherwise."""
-        name = str(tool_input.tool_args.get("name", ""))
-        arguments = tool_input.tool_args.get("arguments") or {}
+        name = exposed_tool_name(
+            str(tool_input.tool_args.get("name", "")), self._exposed_names
+        )
+        raw_arguments = tool_input.tool_args.get("arguments") or {}
         if name not in self._exposed_names:
+            return _unknown_tool(name)
+        arguments = forwarded_proxy_arguments(name, raw_arguments)
+        if arguments is None:
             return _unknown_tool(name)
         refused = _refuse_hidden_proxy_target(name, arguments, self._exposed_targets)
         if refused is not None:
@@ -727,8 +676,10 @@ class HaMcpCallTool(llm.Tool):
             hass, self._server_url, name, arguments, llm_context.platform
         )
         if dumped is None:
-            target = _dispatched_proxy_target(name, arguments)
-            return _unknown_tool(target or name)
+            target = dispatched_proxy_target(name, arguments)
+            return _unknown_tool(
+                name if target in {None, UNREADABLE_PROXY_TARGET} else target
+            )
         return tool_result(dumped, error=dumped.get("isError") is True)
 
 
@@ -778,7 +729,7 @@ class HaMcpLlmApi(llm.API):
         exposed = [
             t
             for t in exposed
-            if t.name != _CALL_TOOL_NAME and not _is_server_search_tool(t.name)
+            if t.name != _CALL_TOOL_NAME and not is_server_search_tool(t.name)
         ]
         if not stamped:
             _LOGGER.warning(
@@ -791,7 +742,7 @@ class HaMcpLlmApi(llm.API):
         # unpinned catalog. Proxy calls still have to name an exposed target,
         # so read that set from the full catalog when a proxy is reachable.
         exposed_targets = {tool.name for tool in exposed}
-        if any(_is_call_proxy(tool.name) for tool in exposed):
+        if any(is_call_proxy(tool.name) for tool in exposed):
             try:
                 exposed_targets = await _list_exposed_targets(self.server_url)
             except _transport_errors() as err:
@@ -844,7 +795,7 @@ class HaMcpLlmApi(llm.API):
             self.server_url,
             title=tool_title(tool),
             hints=tool_hints(tool),
-            exposed_targets=exposed_targets if _is_call_proxy(tool.name) else None,
+            exposed_targets=exposed_targets if is_call_proxy(tool.name) else None,
         )
 
     def _build_full_tools(
